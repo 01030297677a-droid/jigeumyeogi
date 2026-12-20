@@ -1,0 +1,27 @@
+name: jigeumyeogi
+description: "지금여기 — 실시간 혼잡도 · 웨이팅 공유 앱 (무가입 익명 포인트)"
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: '>=3.3.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  # Supabase (DB · RPC · Realtime)
+  supabase_flutter: ^2.8.0
+  # 기기 고유 UUID · 닉네임 저장
+  shared_preferences: ^2.3.2
+  # 첫 실행 시 기기 UUID 생성
+  uuid: ^4.5.1
+  cupertino_icons: ^1.0.8
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^4.0.0
+
+flutter:
+  uses-material-design: true
