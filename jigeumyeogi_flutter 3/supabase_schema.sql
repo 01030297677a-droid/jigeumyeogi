@@ -459,7 +459,155 @@ end $$;
 
 -- PostgREST 스키마 캐시 새로고침 (새 RPC 함수를 앱에서 바로 쓸 수 있게)
 notify pgrst, 'reload schema';
+-- ============================================================================
+--  지금여기 — 신고 · 차단 기능 추가
+--  Supabase 대시보드 > SQL Editor 에 전체를 붙여넣고 Run 을 한 번 누르세요.
+--  기존 테이블과 데이터는 바꾸지 않아요. 여러 번 실행해도 괜찮아요.
+-- ============================================================================
+begin;
 
+-- 신고 내역: Table Editor > content_reports 에서 확인하세요.
+create table if not exists public.content_reports (
+  id          bigint generated always as identity primary key,
+  created_at  timestamptz not null default now(),
+  reporter_id text not null,
+  kind        text not null check (kind in ('place', 'quote', 'question', 'answer')),
+  target_id   text not null,
+  author_id   text,
+  reason      text not null,
+  detail      text not null default '',
+  snapshot    text not null default '',
+  resolved    boolean not null default false
+);
+
+-- 답변 · 한 줄 제보 작성자 기록
+create table if not exists public.content_authors (
+  kind       text not null check (kind in ('quote', 'answer')),
+  target_id  text not null,
+  author_id  text not null,
+  updated_at timestamptz not null default now(),
+  primary key (kind, target_id)
+);
+
+-- 차단 목록
+create table if not exists public.author_blocks (
+  blocker_id text not null,
+  blocked_id text not null,
+  created_at timestamptz not null default now(),
+  primary key (blocker_id, blocked_id)
+);
+
+-- 앱에서는 아래 함수로만 접근하고, 테이블을 직접 읽거나 쓸 수 없어요.
+alter table public.content_reports enable row level security;
+alter table public.content_authors enable row level security;
+alter table public.author_blocks   enable row level security;
+revoke all on public.content_reports, public.content_authors, public.author_blocks
+  from anon, authenticated;
+
+-- (내부용) 글의 작성자 찾기
+create or replace function public.content_author_of(p_kind text, p_target_id text)
+returns text language sql stable security definer set search_path = '' as $$
+  select case p_kind
+    when 'question' then (select q.user_id::text    from public.questions q where q.id::text = p_target_id)
+    when 'place'    then (select p.created_by::text from public.places p    where p.id::text = p_target_id)
+    else (select a.author_id from public.content_authors a
+           where a.kind = p_kind and a.target_id = p_target_id)
+  end;
+$$;
+
+-- (내부용) 등록된 사용자인지 확인
+create or replace function public.assert_known_user(p_user_id text)
+returns void language plpgsql stable security definer set search_path = '' as $$
+begin
+  if not exists (select 1 from public.users_anon u where u.id::text = p_user_id) then
+    raise exception 'USER_NOT_FOUND|사용자 정보를 찾을 수 없어요.';
+  end if;
+end;
+$$;
+
+create or replace function public.register_content_author(
+  p_user_id text, p_kind text, p_target_id text
+) returns void language plpgsql security definer set search_path = '' as $$
+begin
+  perform public.assert_known_user(p_user_id);
+  if p_kind = 'answer' then
+    -- 답변은 처음 쓴 사람만 기록해요.
+    insert into public.content_authors (kind, target_id, author_id)
+    values (p_kind, p_target_id, p_user_id)
+    on conflict (kind, target_id) do nothing;
+  else
+    -- 한 줄 제보는 마지막으로 쓴 사람으로 바꿔요.
+    insert into public.content_authors (kind, target_id, author_id)
+    values (p_kind, p_target_id, p_user_id)
+    on conflict (kind, target_id)
+    do update set author_id = excluded.author_id, updated_at = now();
+  end if;
+end;
+$$;
+
+create or replace function public.report_content(
+  p_user_id text, p_kind text, p_target_id text,
+  p_reason text, p_detail text, p_snapshot text
+) returns void language plpgsql security definer set search_path = '' as $$
+begin
+  perform public.assert_known_user(p_user_id);
+  insert into public.content_reports
+    (reporter_id, kind, target_id, author_id, reason, detail, snapshot)
+  values
+    (p_user_id, p_kind, p_target_id, public.content_author_of(p_kind, p_target_id),
+     left(p_reason, 100), left(coalesce(p_detail, ''), 200), left(coalesce(p_snapshot, ''), 500));
+end;
+$$;
+
+create or replace function public.block_content_author(
+  p_user_id text, p_kind text, p_target_id text
+) returns text language plpgsql security definer set search_path = '' as $$
+declare
+  v_author text := public.content_author_of(p_kind, p_target_id);
+begin
+  perform public.assert_known_user(p_user_id);
+  if v_author is null then return 'unknown'; end if;
+  if v_author = p_user_id then return 'self'; end if;
+  insert into public.author_blocks (blocker_id, blocked_id)
+  values (p_user_id, v_author)
+  on conflict do nothing;
+  return 'blocked';
+end;
+$$;
+
+create or replace function public.unblock_all_authors(p_user_id text)
+returns void language sql security definer set search_path = '' as $$
+  delete from public.author_blocks where blocker_id = p_user_id;
+$$;
+
+create or replace function public.hidden_content(p_user_id text)
+returns table (kind text, target_id text)
+language sql stable security definer set search_path = '' as $$
+  with b as (select blocked_id from public.author_blocks where blocker_id = p_user_id)
+  select 'question'::text, q.id::text from public.questions q
+   where q.user_id::text in (select blocked_id from b)
+  union all
+  select 'place'::text, p.id::text from public.places p
+   where p.created_by::text in (select blocked_id from b)
+  union all
+  select a.kind, a.target_id from public.content_authors a
+   where a.author_id in (select blocked_id from b);
+$$;
+
+-- 내부용 함수는 앱에서 부를 수 없게 막아요.
+revoke execute on function public.content_author_of(text, text) from public, anon, authenticated;
+revoke execute on function public.assert_known_user(text)       from public, anon, authenticated;
+
+grant execute on function public.register_content_author(text, text, text)                to anon, authenticated;
+grant execute on function public.report_content(text, text, text, text, text, text)       to anon, authenticated;
+grant execute on function public.block_content_author(text, text, text)                   to anon, authenticated;
+grant execute on function public.unblock_all_authors(text)                                to anon, authenticated;
+grant execute on function public.hidden_content(text)                                     to anon, authenticated;
+
+commit;
+
+-- 새 함수를 앱에서 바로 쓸 수 있게 API 목록을 새로 고쳐요.
+notify pgrst, 'reload schema';
 -- ============================================================================
 --  끝. 정상 실행되면 "Success. No rows returned" 메시지가 나옵니다.
 --  Table Editor 에서 places(8곳), questions(2건), reports(8건), users_anon(2명)
