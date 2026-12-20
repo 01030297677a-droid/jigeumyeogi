@@ -26,6 +26,10 @@ const String SUPABASE_ANON_KEY = 'sb_publishable_c32fL_X2SWtkKNZIfS7iYg_B31taD1c
 
 // ============================================================================
 
+/// 이용약관 화면에 보여줄 문의 이메일이에요.
+// ignore: constant_identifier_names
+const String SUPPORT_EMAIL = '01030297677a@gmail.com';
+
 bool get isSupabaseConfigured =>
     !SUPABASE_URL.contains('YOUR-') && !SUPABASE_ANON_KEY.contains('YOUR-');
 
@@ -100,7 +104,7 @@ class JigeumyeogiApp extends StatelessWidget {
           displayColor: AppColors.text,
         ),
       ),
-      home: const HomePage(),
+      home: const TermsGate(),
     );
   }
 }
@@ -183,6 +187,52 @@ String errorMessage(Object error) {
     return error.message.isEmpty ? '요청을 처리하지 못했어요.' : error.message;
   }
   return '연결에 문제가 있어요. 잠시 후 다시 시도해 주세요.\n($error)';
+}
+
+OverlayEntry? _toastEntry;
+Timer? _toastTimer;
+
+/// 열려 있는 시트보다 위에 안내 문구를 잠깐 보여줘요.
+void showAppToast(BuildContext context, String message) {
+  final overlay = Overlay.maybeOf(context, rootOverlay: true);
+  if (overlay == null) return;
+  _toastTimer?.cancel();
+  _toastEntry?.remove();
+
+  final entry = OverlayEntry(
+    builder: (ctx) {
+      final media = MediaQuery.of(ctx);
+      return Positioned(
+        left: 24,
+        right: 24,
+        bottom: media.viewInsets.bottom + media.padding.bottom + 24,
+        child: IgnorePointer(
+          child: Material(
+            color: AppColors.ink,
+            borderRadius: BorderRadius.circular(22),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 13),
+              child: Text(
+                message,
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  fontWeight: FontWeight.w800,
+                  color: AppColors.yellow,
+                  fontSize: 13.5,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    },
+  );
+  _toastEntry = entry;
+  overlay.insert(entry);
+  _toastTimer = Timer(const Duration(milliseconds: 2600), () {
+    entry.remove();
+    if (_toastEntry == entry) _toastEntry = null;
+  });
 }
 
 String relativeTime(DateTime? time) {
@@ -521,12 +571,67 @@ class AppApi {
       'p_level': level.value,
       'p_comment': trimmed.isEmpty ? null : trimmed,
     });
+    await _registerAuthor(userId, ContentTarget.quote, placeId);
     final map = Map<String, dynamic>.from(res as Map);
     return ReportResult(
       points: (map['points'] as num?)?.toInt() ?? 0,
       awarded: (map['awarded'] as num?)?.toInt() ?? reportReward,
       quote: (map['quote'] ?? '').toString(),
     );
+  }
+
+  // ---- 신고 · 차단 (supabase_safety.sql 필요) ----
+
+  /// 답변·한 줄 제보를 누가 썼는지 서버에만 기록해요. (작성자 차단에 사용)
+  Future<void> _registerAuthor(String userId, String kind, String targetId) async {
+    try {
+      await _db.rpc('register_content_author', params: {
+        'p_user_id': userId,
+        'p_kind': kind,
+        'p_target_id': targetId,
+      });
+    } catch (_) {
+      // 글은 이미 저장됐으니 조용히 넘어가요.
+    }
+  }
+
+  Future<void> reportContent({
+    required String userId,
+    required ContentTarget target,
+    required String reason,
+    required String detail,
+  }) async {
+    await _db.rpc('report_content', params: {
+      'p_user_id': userId,
+      'p_kind': target.kind,
+      'p_target_id': target.id,
+      'p_reason': reason,
+      'p_detail': detail.trim(),
+      'p_snapshot': target.snapshot,
+    });
+  }
+
+  /// 결과: 'blocked'(차단됨) · 'self'(내 글) · 'unknown'(작성자 기록 없음)
+  Future<String> blockAuthor({required String userId, required ContentTarget target}) async {
+    final res = await _db.rpc('block_content_author', params: {
+      'p_user_id': userId,
+      'p_kind': target.kind,
+      'p_target_id': target.id,
+    });
+    return res.toString();
+  }
+
+  Future<void> unblockAll(String userId) async {
+    await _db.rpc('unblock_all_authors', params: {'p_user_id': userId});
+  }
+
+  /// 내가 차단한 사람들이 쓴 글 목록 ('종류:ID' 형식)
+  Future<Set<String>> fetchHiddenContent(String userId) async {
+    final res = await _db.rpc('hidden_content', params: {'p_user_id': userId});
+    return (res as List).map((row) {
+      final map = Map<String, dynamic>.from(row as Map);
+      return '${map['kind']}:${map['target_id']}';
+    }).toSet();
   }
 
   /// 실시간 질문 작성 → -100P 차감 (100P 미만이면 서버가 거절해요)
@@ -557,6 +662,7 @@ class AppApi {
       'p_user_id': userId,
       'p_answer': answer.trim(),
     });
+    await _registerAuthor(userId, ContentTarget.answer, questionId);
   }
 
   /// 새 장소 등록
@@ -589,6 +695,572 @@ class AppApi {
 }
 
 // ----------------------------------------------------------------------------
+//  신고 · 차단
+// ----------------------------------------------------------------------------
+const String kHiddenText = '신고하거나 차단해서 숨긴 글이에요.';
+
+const List<String> kReportReasons = [
+  '거짓 정보예요',
+  '욕설 · 비방 · 혐오 표현이에요',
+  '광고 · 도배예요',
+  '음란하거나 불쾌한 내용이에요',
+  '개인정보가 들어 있어요',
+  '기타',
+];
+
+/// 신고하거나 차단할 수 있는 글 하나를 가리켜요.
+class ContentTarget {
+  const ContentTarget({
+    required this.kind,
+    required this.id,
+    required this.snapshot,
+    this.stamp = '',
+  });
+
+  static const String place = 'place';
+  static const String quote = 'quote';
+  static const String question = 'question';
+  static const String answer = 'answer';
+
+  final String kind;
+  final String id;
+
+  /// 신고 당시의 내용 (나중에 바뀌어도 운영자가 확인할 수 있게 함께 보내요)
+  final String snapshot;
+
+  /// 한 줄 제보는 계속 바뀌므로, 숨길 때 제보 시각까지 함께 구분해요.
+  final String stamp;
+
+  String get blockKey => '$kind:$id';
+  String get localKey => stamp.isEmpty ? blockKey : '$blockKey:$stamp';
+
+  factory ContentTarget.ofPlace(Place p) =>
+      ContentTarget(kind: place, id: p.id, snapshot: p.name);
+
+  factory ContentTarget.ofQuote(Place p) => ContentTarget(
+        kind: quote,
+        id: p.id,
+        snapshot: p.latestQuote,
+        stamp: (p.latestReportAt?.millisecondsSinceEpoch ?? 0).toString(),
+      );
+
+  factory ContentTarget.ofQuestion(Question q) =>
+      ContentTarget(kind: question, id: q.id, snapshot: q.content);
+
+  factory ContentTarget.ofAnswer(Question q) =>
+      ContentTarget(kind: answer, id: q.id, snapshot: q.answer ?? '');
+}
+
+/// 숨긴 글을 관리해요. 신고한 글은 이 기기에, 차단한 사람은 서버에 저장돼요.
+class SafetyStore extends ChangeNotifier {
+  SafetyStore(this._api);
+
+  static const String _prefsKey = 'jigeumyeogi_hidden_v1';
+
+  final AppApi _api;
+  String _userId = '';
+  Set<String> _local = {};
+  Set<String> _blocked = {};
+  bool _disposed = false;
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
+  }
+
+  bool isHidden(ContentTarget target) =>
+      _local.contains(target.localKey) || _blocked.contains(target.blockKey);
+
+  Future<void> init(String userId) async {
+    _userId = userId;
+    final prefs = await SharedPreferences.getInstance();
+    _local = (prefs.getStringList(_prefsKey) ?? const <String>[]).toSet();
+    _notify();
+  }
+
+  Future<void> refresh() async {
+    if (_userId.isEmpty) return;
+    try {
+      final next = await _api.fetchHiddenContent(_userId);
+      if (next.length == _blocked.length && next.containsAll(_blocked)) return;
+      _blocked = next;
+      _notify();
+    } catch (_) {
+      // 목록을 못 불러와도 앱은 계속 쓸 수 있게 해요.
+    }
+  }
+
+  Future<void> report(ContentTarget target, String reason, String detail) async {
+    await _api.reportContent(
+      userId: _userId,
+      target: target,
+      reason: reason,
+      detail: detail,
+    );
+    await _hideLocally(target);
+  }
+
+  Future<String> block(ContentTarget target) async {
+    final status = await _api.blockAuthor(userId: _userId, target: target);
+    if (status == 'blocked') {
+      _blocked = {..._blocked, target.blockKey};
+      _notify();
+      await refresh();
+    } else if (status == 'unknown') {
+      await _hideLocally(target);
+    }
+    return status;
+  }
+
+  Future<void> resetAll() async {
+    await _api.unblockAll(_userId);
+    _local = {};
+    _blocked = {};
+    await _save();
+    _notify();
+  }
+
+  Future<void> _hideLocally(ContentTarget target) async {
+    _local = {..._local, target.localKey};
+    _notify();
+    await _save();
+  }
+
+  Future<void> _save() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList(_prefsKey, _local.toList());
+  }
+
+  void _notify() {
+    if (!_disposed) notifyListeners();
+  }
+}
+
+/// 신고·차단을 진행하고, 글이 숨겨졌으면 true를 돌려줘요.
+Future<bool> runSafetyAction({
+  required BuildContext context,
+  required String action,
+  required SafetyStore safety,
+  required ContentTarget target,
+  required ValueChanged<String> onToast,
+}) async {
+  if (action == _SafetyMenu.report) {
+    final draft = await showModalBottomSheet<_ReportDraft>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => _ReportSheet(target: target),
+    );
+    if (draft == null) return false;
+    try {
+      await safety.report(target, draft.reason, draft.detail);
+      onToast('신고를 접수하고 글을 숨겼어요.');
+      return true;
+    } catch (e) {
+      onToast('신고를 보내지 못했어요. ${errorMessage(e)}');
+      return false;
+    }
+  }
+
+  final ok = await _confirm(
+    context,
+    title: '작성자를 차단할까요?',
+    message: '이 사람이 쓴 장소·제보·질문·답변이 모두 보이지 않게 돼요.',
+    confirmLabel: '차단하기',
+  );
+  if (!ok) return false;
+  try {
+    final status = await safety.block(target);
+    switch (status) {
+      case 'blocked':
+        onToast('작성자를 차단했어요.');
+        return true;
+      case 'self':
+        onToast('내가 쓴 글이에요.');
+        return false;
+      default:
+        onToast('작성자 기록이 없어 이 글만 숨겼어요.');
+        return true;
+    }
+  } catch (e) {
+    onToast('차단하지 못했어요. ${errorMessage(e)}');
+    return false;
+  }
+}
+
+Future<bool> _confirm(
+  BuildContext context, {
+  required String title,
+  required String message,
+  required String confirmLabel,
+}) async {
+  final result = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      backgroundColor: AppColors.card,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
+      title: Text(
+        title,
+        style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w900),
+      ),
+      content: Text(
+        message,
+        style: const TextStyle(
+          fontSize: 14,
+          height: 1.5,
+          fontWeight: FontWeight.w600,
+          color: AppColors.quiet,
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(ctx).pop(false),
+          child: const Text(
+            '취소',
+            style: TextStyle(color: AppColors.quiet, fontWeight: FontWeight.w700),
+          ),
+        ),
+        FilledButton(
+          style: FilledButton.styleFrom(
+            backgroundColor: AppColors.ink,
+            foregroundColor: AppColors.yellow,
+          ),
+          onPressed: () => Navigator.of(ctx).pop(true),
+          child: Text(confirmLabel, style: const TextStyle(fontWeight: FontWeight.w800)),
+        ),
+      ],
+    ),
+  );
+  return result ?? false;
+}
+
+/// 글 옆에 붙는 ⋮ 메뉴 (신고하기 / 작성자 차단하기)
+class _SafetyMenu extends StatelessWidget {
+  const _SafetyMenu({required this.onSelected});
+
+  static const String report = 'report';
+  static const String block = 'block';
+
+  final ValueChanged<String> onSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    const style = TextStyle(
+      fontSize: 14,
+      fontWeight: FontWeight.w700,
+      color: AppColors.text,
+    );
+    return PopupMenuButton<String>(
+      tooltip: '신고 · 차단',
+      color: AppColors.card,
+      icon: const Icon(Icons.more_vert_rounded, size: 20, color: AppColors.quiet),
+      onSelected: onSelected,
+      itemBuilder: (ctx) => const [
+        PopupMenuItem<String>(value: report, child: Text('신고하기', style: style)),
+        PopupMenuItem<String>(value: block, child: Text('작성자 차단하기', style: style)),
+      ],
+    );
+  }
+}
+
+class _ReportDraft {
+  const _ReportDraft({required this.reason, required this.detail});
+
+  final String reason;
+  final String detail;
+}
+
+class _ReportSheet extends StatefulWidget {
+  const _ReportSheet({required this.target});
+
+  final ContentTarget target;
+
+  @override
+  State<_ReportSheet> createState() => _ReportSheetState();
+}
+
+class _ReportSheetState extends State<_ReportSheet> {
+  final TextEditingController _detailController = TextEditingController();
+  String? _reason;
+
+  @override
+  void dispose() {
+    _detailController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final media = MediaQuery.of(context);
+    final reason = _reason;
+    return Padding(
+      padding: EdgeInsets.only(bottom: media.viewInsets.bottom),
+      child: Container(
+        constraints: BoxConstraints(maxHeight: media.size.height * 0.85),
+        decoration: const BoxDecoration(
+          color: AppColors.card,
+          borderRadius: BorderRadius.vertical(top: Radius.circular(26)),
+        ),
+        child: SafeArea(
+          top: false,
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(20, 20, 20, 20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  '신고하는 이유를 골라 주세요',
+                  style: TextStyle(
+                    fontSize: 17,
+                    fontWeight: FontWeight.w900,
+                    color: AppColors.text,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  '"${widget.target.snapshot}"',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: AppColors.quiet,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                ...kReportReasons.map(
+                  (item) => Padding(
+                    padding: const EdgeInsets.only(bottom: 6),
+                    child: Material(
+                      color: item == reason ? AppColors.yellow : AppColors.fill,
+                      borderRadius: BorderRadius.circular(14),
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(14),
+                        onTap: () => setState(() => _reason = item),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  item,
+                                  style: const TextStyle(
+                                    fontSize: 14.5,
+                                    fontWeight: FontWeight.w700,
+                                    color: AppColors.text,
+                                  ),
+                                ),
+                              ),
+                              if (item == reason)
+                                const Icon(Icons.check_rounded, size: 20, color: AppColors.ink),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 4),
+                TextField(
+                  controller: _detailController,
+                  maxLength: 200,
+                  style: const TextStyle(fontSize: 14.5, fontWeight: FontWeight.w600),
+                  decoration: InputDecoration(
+                    counterText: '',
+                    hintText: '자세한 내용 (선택)',
+                    hintStyle: const TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w500,
+                      color: AppColors.faint,
+                    ),
+                    filled: true,
+                    fillColor: AppColors.fill,
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(14),
+                      borderSide: BorderSide.none,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton(
+                    style: FilledButton.styleFrom(
+                      backgroundColor: AppColors.red,
+                      foregroundColor: Colors.white,
+                      disabledBackgroundColor: const Color(0xFFB9BCC2),
+                      disabledForegroundColor: Colors.white,
+                      padding: const EdgeInsets.symmetric(vertical: 15),
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                    ),
+                    onPressed: reason == null
+                        ? null
+                        : () => Navigator.of(context).pop(
+                              _ReportDraft(reason: reason, detail: _detailController.text),
+                            ),
+                    child: const Text(
+                      '신고하기',
+                      style: TextStyle(fontSize: 15, fontWeight: FontWeight.w900),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// ----------------------------------------------------------------------------
+//  이용약관 동의
+// ----------------------------------------------------------------------------
+const String _termsPrefsKey = 'jigeumyeogi_terms_v1';
+
+const String kTermsText = '''
+1. 서비스 소개
+지금여기는 사용자들이 장소의 혼잡도와 대기 상황을 서로 알려 주는 앱이에요. 사용자가 올린 정보는 실제와 다를 수 있어요.
+
+2. 올리면 안 되는 내용
+· 사실이 아닌 제보나 다른 사람을 속이는 내용
+· 욕설, 비방, 괴롭힘, 차별·혐오 표현
+· 음란하거나 폭력적인 내용, 불법적인 내용
+· 전화번호, 주소, 차량 번호 같은 개인정보
+· 광고, 도배, 포인트를 얻기 위한 반복 제보
+
+3. 신고와 차단
+글 옆의 ⋮ 메뉴에서 신고하거나 작성자를 차단할 수 있어요. 운영자는 신고 내용을 확인해 약관을 어긴 글을 삭제하고, 작성자의 이용을 제한할 수 있어요.
+
+4. 포인트
+포인트는 앱 안에서 질문할 때만 쓸 수 있고, 현금으로 바꿀 수 없어요. 앱을 지우면 포인트가 이어지지 않을 수 있어요.
+
+5. 저장하는 정보
+앱이 자동으로 만든 사용자 ID, 닉네임, 포인트와 작성한 장소·제보·질문·답변, 신고·차단 기록을 저장해요. 작성한 장소·제보·질문·답변은 다른 사용자에게 공개돼요.
+''';
+
+/// 약관에 동의하기 전에는 앱을 쓸 수 없어요.
+class TermsGate extends StatefulWidget {
+  const TermsGate({super.key});
+
+  @override
+  State<TermsGate> createState() => _TermsGateState();
+}
+
+class _TermsGateState extends State<TermsGate> {
+  bool? _agreed;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    var agreed = false;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      agreed = prefs.getBool(_termsPrefsKey) ?? false;
+    } catch (_) {
+      // 읽지 못하면 다시 동의를 받아요.
+    }
+    if (!mounted) return;
+    setState(() => _agreed = agreed);
+  }
+
+  Future<void> _agree() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(_termsPrefsKey, true);
+    } catch (_) {
+      // 저장하지 못하면 다음에 열 때 다시 물어봐요.
+    }
+    if (!mounted) return;
+    setState(() => _agreed = true);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final agreed = _agreed;
+    if (agreed == null) {
+      return const Scaffold(
+        backgroundColor: AppColors.bg,
+        body: Center(child: CircularProgressIndicator(color: AppColors.ink)),
+      );
+    }
+    return agreed ? const HomePage() : TermsPage(onAgree: _agree);
+  }
+}
+
+/// [onAgree]가 있으면 동의 버튼을, 없으면 닫기 버튼을 보여줘요.
+class TermsPage extends StatelessWidget {
+  const TermsPage({super.key, this.onAgree});
+
+  final VoidCallback? onAgree;
+
+  @override
+  Widget build(BuildContext context) {
+    final agree = onAgree;
+    return Scaffold(
+      backgroundColor: AppColors.card,
+      body: SafeArea(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Padding(
+              padding: EdgeInsets.fromLTRB(22, 24, 22, 12),
+              child: Text(
+                '지금여기 이용약관',
+                style: TextStyle(
+                  fontSize: 22,
+                  fontWeight: FontWeight.w900,
+                  color: AppColors.text,
+                ),
+              ),
+            ),
+            Expanded(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(22, 0, 22, 20),
+                child: Text(
+                  SUPPORT_EMAIL.isEmpty ? kTermsText : '$kTermsText\n문의: $SUPPORT_EMAIL',
+                  style: const TextStyle(
+                    fontSize: 14,
+                    height: 1.65,
+                    fontWeight: FontWeight.w500,
+                    color: AppColors.text,
+                  ),
+                ),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(22, 10, 22, 16),
+              child: SizedBox(
+                width: double.infinity,
+                child: FilledButton(
+                  style: FilledButton.styleFrom(
+                    backgroundColor: AppColors.ink,
+                    foregroundColor: AppColors.yellow,
+                    padding: const EdgeInsets.symmetric(vertical: 15),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                  ),
+                  onPressed: agree ?? (() => Navigator.of(context).pop()),
+                  child: Text(
+                    agree == null ? '닫기' : '동의하고 시작하기',
+                    style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w900),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ----------------------------------------------------------------------------
 //  홈 화면
 // ----------------------------------------------------------------------------
 class HomePage extends StatefulWidget {
@@ -600,6 +1272,7 @@ class HomePage extends StatefulWidget {
 
 class _HomePageState extends State<HomePage> {
   late final AppApi _api = AppApi(Supabase.instance.client);
+  late final SafetyStore _safety = SafetyStore(_api);
   final TextEditingController _searchController = TextEditingController();
   final ValueNotifier<int> _liveTick = ValueNotifier<int>(0);
   final Uuid _uuid = const Uuid();
@@ -626,7 +1299,12 @@ class _HomePageState extends State<HomePage> {
   @override
   void initState() {
     super.initState();
+    _safety.addListener(_onSafetyChanged);
     _bootstrap();
+  }
+
+  void _onSafetyChanged() {
+    if (mounted) setState(() {});
   }
 
   @override
@@ -634,6 +1312,8 @@ class _HomePageState extends State<HomePage> {
     _reloadTimer?.cancel();
     _searchController.dispose();
     _liveTick.dispose();
+    _safety.removeListener(_onSafetyChanged);
+    _safety.dispose();
     final channel = _channel;
     if (channel != null) {
       Supabase.instance.client.removeChannel(channel);
@@ -688,12 +1368,14 @@ class _HomePageState extends State<HomePage> {
     }
 
     final user = await _api.fetchOrCreateUser(id, nickname);
+    await _safety.init(user.id);
     if (!mounted) return;
     setState(() => _user = user);
   }
 
   Future<void> _loadPlaces() async {
     final list = await _api.fetchPlaces();
+    await _safety.refresh();
     if (!mounted) return;
     setState(() => _places = list);
   }
@@ -762,42 +1444,25 @@ class _HomePageState extends State<HomePage> {
   }
 
   void _showToast(String message) {
-    final messenger = ScaffoldMessenger.of(context);
-    messenger.hideCurrentSnackBar();
-    messenger.showSnackBar(
-      SnackBar(
-        content: Text(
-          message,
-          textAlign: TextAlign.center,
-          style: const TextStyle(
-            fontWeight: FontWeight.w800,
-            color: AppColors.yellow,
-            fontSize: 13.5,
-          ),
-        ),
-        backgroundColor: AppColors.ink,
-        behavior: SnackBarBehavior.floating,
-        duration: const Duration(milliseconds: 2200),
-        margin: const EdgeInsets.fromLTRB(24, 0, 24, 20),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(999)),
-      ),
-    );
+    if (!mounted) return;
+    showAppToast(context, message);
   }
 
   // ---- 목록 필터 -----------------------------------------------------------
 
   List<Place> get _visiblePlaces {
     final q = _searchQuery.trim().toLowerCase();
+    final places = _places.where((p) => !_safety.isHidden(ContentTarget.ofPlace(p)));
     if (q.isNotEmpty) {
       // 검색 중에는 지역 필터와 상관없이 전국에서 찾아요.
-      return _places.where((p) {
+      return places.where((p) {
         return p.name.toLowerCase().contains(q) ||
             p.displayArea.toLowerCase().contains(q) ||
             p.city.toLowerCase().contains(q) ||
             p.district.toLowerCase().contains(q);
       }).toList();
     }
-    return _places.where((p) {
+    return places.where((p) {
       final matchCity = _selectedCity == kAllCity || p.city == _selectedCity;
       final matchDistrict = _selectedCity == kAllCity ||
           _selectedDistrict == kAllDistrict ||
@@ -859,6 +1524,7 @@ class _HomePageState extends State<HomePage> {
       barrierColor: const Color(0x8C0F172A),
       builder: (ctx) => _PlaceDetailSheet(
         api: _api,
+        safety: _safety,
         place: place,
         user: _user ?? const AnonUser(id: '', nickname: '익명', points: 0),
         liveTick: _liveTick,
@@ -919,11 +1585,52 @@ class _HomePageState extends State<HomePage> {
               _buildRegionCard(),
               const SizedBox(height: 12),
               ..._buildBody(),
+              const SizedBox(height: 8),
+              _buildFooter(),
             ],
           ),
         ),
       ),
     );
+  }
+
+  Widget _buildFooter() {
+    const style = TextStyle(
+      fontSize: 12.5,
+      fontWeight: FontWeight.w700,
+      color: AppColors.quiet,
+    );
+    return Wrap(
+      alignment: WrapAlignment.center,
+      children: [
+        TextButton(
+          onPressed: () => Navigator.of(context).push(
+            MaterialPageRoute<void>(builder: (ctx) => const TermsPage()),
+          ),
+          child: const Text('이용약관', style: style),
+        ),
+        TextButton(
+          onPressed: _resetSafety,
+          child: const Text('차단 · 숨김 해제', style: style),
+        ),
+      ],
+    );
+  }
+
+  Future<void> _resetSafety() async {
+    final ok = await _confirm(
+      context,
+      title: '차단 · 숨김 해제',
+      message: '차단한 사람과 숨긴 글을 모두 다시 볼 수 있게 돼요.',
+      confirmLabel: '모두 해제',
+    );
+    if (!ok || !mounted) return;
+    try {
+      await _safety.resetAll();
+      _showToast('차단과 숨김을 모두 해제했어요.');
+    } catch (e) {
+      _showToast(errorMessage(e));
+    }
   }
 
   Widget _buildBanner() {
@@ -1379,6 +2086,7 @@ class _HomePageState extends State<HomePage> {
           padding: const EdgeInsets.only(bottom: 12),
           child: _PlaceCard(
             place: place,
+            quoteHidden: _safety.isHidden(ContentTarget.ofQuote(place)),
             onTap: () => _openDetailSheet(place),
           ),
         ),
@@ -1391,9 +2099,10 @@ class _HomePageState extends State<HomePage> {
 //  장소 카드
 // ----------------------------------------------------------------------------
 class _PlaceCard extends StatelessWidget {
-  const _PlaceCard({required this.place, required this.onTap});
+  const _PlaceCard({required this.place, required this.quoteHidden, required this.onTap});
 
   final Place place;
+  final bool quoteHidden;
   final VoidCallback onTap;
 
   @override
@@ -1478,7 +2187,7 @@ class _PlaceCard extends StatelessWidget {
               ),
               const SizedBox(height: 11),
               Text(
-                '"${place.latestQuote}"',
+                quoteHidden ? kHiddenText : '"${place.latestQuote}"',
                 maxLines: 2,
                 overflow: TextOverflow.ellipsis,
                 style: const TextStyle(
@@ -1770,6 +2479,7 @@ class _OptionSheet extends StatelessWidget {
 class _PlaceDetailSheet extends StatefulWidget {
   const _PlaceDetailSheet({
     required this.api,
+    required this.safety,
     required this.place,
     required this.user,
     required this.liveTick,
@@ -1779,6 +2489,7 @@ class _PlaceDetailSheet extends StatefulWidget {
   });
 
   final AppApi api;
+  final SafetyStore safety;
   final Place place;
   final AnonUser user;
   final ValueNotifier<int> liveTick;
@@ -1808,12 +2519,33 @@ class _PlaceDetailSheetState extends State<_PlaceDetailSheet> {
     _selectedLevel = widget.place.level;
     _points = widget.user.points;
     widget.liveTick.addListener(_onLiveTick);
+    widget.safety.addListener(_onSafetyChanged);
     _loadQuestions();
+  }
+
+  void _onSafetyChanged() {
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _runSafety(String action, ContentTarget target) async {
+    final hidden = await runSafetyAction(
+      context: context,
+      action: action,
+      safety: widget.safety,
+      target: target,
+      onToast: widget.onToast,
+    );
+    if (!hidden || !mounted) return;
+    // 장소 자체를 신고·차단했다면 상세 화면도 닫아요.
+    if (widget.safety.isHidden(ContentTarget.ofPlace(widget.place))) {
+      Navigator.of(context).pop();
+    }
   }
 
   @override
   void dispose() {
     widget.liveTick.removeListener(_onLiveTick);
+    widget.safety.removeListener(_onSafetyChanged);
     _commentController.dispose();
     _questionController.dispose();
     super.dispose();
@@ -1830,6 +2562,7 @@ class _PlaceDetailSheetState extends State<_PlaceDetailSheet> {
     }
     try {
       final list = await widget.api.fetchQuestions(widget.place.id);
+      await widget.safety.refresh();
       if (!mounted) return;
       setState(() {
         _questions = list;
@@ -2013,6 +2746,10 @@ class _PlaceDetailSheetState extends State<_PlaceDetailSheet> {
     final place = widget.place;
     final bottomInset = MediaQuery.of(context).viewInsets.bottom;
     final sheetMaxHeight = MediaQuery.of(context).size.height * 0.9;
+    final quoteTarget = ContentTarget.ofQuote(place);
+    final questions = _questions
+        .where((q) => !widget.safety.isHidden(ContentTarget.ofQuestion(q)))
+        .toList();
 
     return Padding(
       padding: EdgeInsets.only(bottom: bottomInset),
@@ -2068,6 +2805,10 @@ class _PlaceDetailSheetState extends State<_PlaceDetailSheet> {
                         ],
                       ),
                     ),
+                    _SafetyMenu(
+                      onSelected: (action) =>
+                          _runSafety(action, ContentTarget.ofPlace(place)),
+                    ),
                     IconButton(
                       tooltip: '닫기',
                       onPressed: () => Navigator.of(context).pop(),
@@ -2107,6 +2848,39 @@ class _PlaceDetailSheetState extends State<_PlaceDetailSheet> {
                     ),
                   ],
                 ),
+                if (place.latestQuote.trim().isNotEmpty) ...[
+                  const SizedBox(height: 10),
+                  Container(
+                    padding: const EdgeInsets.fromLTRB(14, 4, 2, 4),
+                    decoration: BoxDecoration(
+                      color: AppColors.fill,
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            widget.safety.isHidden(quoteTarget)
+                                ? kHiddenText
+                                : '"${place.latestQuote}"',
+                            style: const TextStyle(
+                              fontSize: 13.5,
+                              height: 1.45,
+                              fontWeight: FontWeight.w600,
+                              color: AppColors.quiet,
+                            ),
+                          ),
+                        ),
+                        if (widget.safety.isHidden(quoteTarget))
+                          const SizedBox(width: 12, height: 40)
+                        else
+                          _SafetyMenu(
+                            onSelected: (action) => _runSafety(action, quoteTarget),
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
                 const SizedBox(height: 20),
 
                 // ---- 현장 상태 제보 (+500P) ----
@@ -2280,7 +3054,7 @@ class _PlaceDetailSheetState extends State<_PlaceDetailSheet> {
                       ),
                     ),
                   )
-                else if (_questions.isEmpty)
+                else if (questions.isEmpty)
                   Container(
                     width: double.infinity,
                     padding: const EdgeInsets.symmetric(vertical: 18, horizontal: 14),
@@ -2299,12 +3073,18 @@ class _PlaceDetailSheetState extends State<_PlaceDetailSheet> {
                     ),
                   )
                 else
-                  ..._questions.map(
+                  ...questions.map(
                     (q) => Padding(
                       padding: const EdgeInsets.only(bottom: 8),
                       child: _QuestionTile(
                         question: q,
+                        isMine: q.userId == widget.user.id,
+                        answerHidden: widget.safety.isHidden(ContentTarget.ofAnswer(q)),
                         onAnswer: () => _promptAnswer(q),
+                        onQuestionMenu: (action) =>
+                            _runSafety(action, ContentTarget.ofQuestion(q)),
+                        onAnswerMenu: (action) =>
+                            _runSafety(action, ContentTarget.ofAnswer(q)),
                       ),
                     ),
                   ),
@@ -2392,10 +3172,21 @@ class _LevelButton extends StatelessWidget {
 }
 
 class _QuestionTile extends StatelessWidget {
-  const _QuestionTile({required this.question, required this.onAnswer});
+  const _QuestionTile({
+    required this.question,
+    required this.isMine,
+    required this.answerHidden,
+    required this.onAnswer,
+    required this.onQuestionMenu,
+    required this.onAnswerMenu,
+  });
 
   final Question question;
+  final bool isMine;
+  final bool answerHidden;
   final VoidCallback onAnswer;
+  final ValueChanged<String> onQuestionMenu;
+  final ValueChanged<String> onAnswerMenu;
 
   @override
   Widget build(BuildContext context) {
@@ -2446,25 +3237,36 @@ class _QuestionTile extends StatelessWidget {
                     ),
                   ),
                 ),
+              if (!isMine) _SafetyMenu(onSelected: onQuestionMenu),
             ],
           ),
           if (question.hasAnswer) ...[
             const SizedBox(height: 6),
             Container(
               width: double.infinity,
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              padding: const EdgeInsets.fromLTRB(10, 2, 0, 2),
               decoration: BoxDecoration(
                 color: AppColors.greenSoft,
                 borderRadius: BorderRadius.circular(10),
               ),
-              child: Text(
-                '답변 · ${question.answer}',
-                style: const TextStyle(
-                  fontSize: 13,
-                  fontWeight: FontWeight.w700,
-                  color: AppColors.green,
-                  height: 1.4,
-                ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      answerHidden ? kHiddenText : '답변 · ${question.answer}',
+                      style: const TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
+                        color: AppColors.green,
+                        height: 1.4,
+                      ),
+                    ),
+                  ),
+                  if (answerHidden)
+                    const SizedBox(width: 10, height: 40)
+                  else
+                    _SafetyMenu(onSelected: onAnswerMenu),
+                ],
               ),
             ),
           ],
@@ -2581,17 +3383,8 @@ class _AddPlaceSheetState extends State<_AddPlaceSheet> {
   }
 
   void _showHint(String message) {
-    final messenger = ScaffoldMessenger.of(context);
-    messenger.hideCurrentSnackBar();
-    messenger.showSnackBar(
-      SnackBar(
-        content: Text(message, style: const TextStyle(fontWeight: FontWeight.w700)),
-        backgroundColor: AppColors.ink,
-        behavior: SnackBarBehavior.floating,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(999)),
-        margin: const EdgeInsets.fromLTRB(24, 0, 24, 20),
-      ),
-    );
+    if (!mounted) return;
+    showAppToast(context, message);
   }
 
   @override
