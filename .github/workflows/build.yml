@@ -2,22 +2,121 @@ name: Build APK
 
 on:
   push:
-    branches: [master]
+    branches: [main, master]
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  APP_NAME: 지금여기
+  APP_ID: com.jigeumyeogi.app
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+
+      - name: 프로젝트 종류 확인
+        id: detect
+        run: |
+          JAVA=17
+          TASK=assembleDebug
+          DIR=android
+          if [ -f gradlew ]; then
+            TYPE=native; DIR=.
+          elif [ -f package.json ] && grep -q '"expo"' package.json; then
+            TYPE=expo; TASK=assembleRelease
+          elif [ -f package.json ] && grep -q '"react-native"' package.json; then
+            TYPE=rn; TASK=assembleRelease
+          elif [ -f package.json ]; then
+            TYPE=web; JAVA=21
+          elif [ -f android/gradlew ] && [ ! -f pubspec.yaml ]; then
+            TYPE=native
+          elif [ ! -f pubspec.yaml ] && [ -n "$(find . -maxdepth 3 -name index.html -not -path './.git/*' -print -quit)" ]; then
+            TYPE=static; JAVA=21
+          else
+            echo "::error::빌드할 수 있는 앱 코드를 찾지 못했어요. 아래 파일 목록을 확인하세요."
+            ls -la
+            exit 1
+          fi
+          echo "종류: $TYPE"
+          {
+            echo "type=$TYPE"
+            echo "java=$JAVA"
+            echo "task=$TASK"
+            echo "dir=$DIR"
+          } >> "$GITHUB_OUTPUT"
+
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
-          java-version: '17'
-          cache: gradle
-      - run: chmod +x gradlew
-      - run: ./gradlew assembleDebug
+          java-version: ${{ steps.detect.outputs.java }}
+
+      - uses: actions/setup-node@v6
+        if: steps.detect.outputs.type != 'native'
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: npm 패키지 설치
+        if: contains(fromJSON('["expo","rn","web"]'), steps.detect.outputs.type)
+        run: npm install
+
+      - name: Expo 안드로이드 폴더 생성
+        if: steps.detect.outputs.type == 'expo'
+        run: |
+          if [ ! -f android/gradlew ]; then
+            CI=1 npx expo prebuild --platform android --no-install
+          fi
+
+      - name: 웹을 안드로이드 앱으로 변환
+        if: contains(fromJSON('["web","static"]'), steps.detect.outputs.type)
+        env:
+          TYPE: ${{ steps.detect.outputs.type }}
+        run: |
+          if [ "$TYPE" = web ]; then
+            npm run build --if-present
+          fi
+          if ! ls capacitor.config.* >/dev/null 2>&1; then
+            WEB=""
+            for d in dist build out www; do
+              if [ -f "$d/index.html" ]; then WEB=$d; break; fi
+            done
+            if [ -z "$WEB" ]; then
+              INDEX=$(find . -maxdepth 3 -name index.html -not -path './node_modules/*' -not -path './.git/*' -printf '%d %p\n' | sort -n | head -1 | cut -d' ' -f2-)
+              if [ -z "$INDEX" ]; then
+                echo "::error::index.html이 없어요. 서버 전용 프로젝트는 APK로 만들 수 없어요."
+                exit 1
+              fi
+              WEB=capacitor-www
+              mkdir "$WEB"
+              tar -C "$(dirname "$INDEX")" --exclude=./.git --exclude=./.github --exclude=./node_modules --exclude="./$WEB" -cf - . | tar -C "$WEB" -xf -
+            fi
+            echo "웹 폴더: $WEB"
+            [ -f package.json ] || npm init -y >/dev/null
+            npm install @capacitor/core@8 @capacitor/android@8
+            npm install -D @capacitor/cli@8
+            npx cap init "$APP_NAME" "$APP_ID" --web-dir "$WEB"
+          fi
+          [ -d android ] || npx cap add android
+          npx cap sync android
+
+      - name: APK 빌드
+        working-directory: ${{ steps.detect.outputs.dir }}
+        run: |
+          chmod +x gradlew
+          ./gradlew ${{ steps.detect.outputs.task }} --no-daemon
+
+      - name: APK 모으기
+        run: |
+          mkdir -p "$RUNNER_TEMP/apk"
+          find "${{ steps.detect.outputs.dir }}" -path '*/build/outputs/apk/*' -name '*.apk' -exec cp {} "$RUNNER_TEMP/apk/" \;
+          ls -lh "$RUNNER_TEMP/apk"
+
       - uses: actions/upload-artifact@v6
         with:
-          name: app-debug
-          path: app/build/outputs/apk/debug/*.apk
+          name: app-apk
+          path: ${{ runner.temp }}/apk/*.apk
+          if-no-files-found: error
