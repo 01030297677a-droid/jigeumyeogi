@@ -28,7 +28,7 @@ const String SUPABASE_ANON_KEY = 'sb_publishable_c32fL_X2SWtkKNZIfS7iYg_B31taD1c
 
 /// 이용약관 화면에 보여줄 문의 이메일이에요.
 // ignore: constant_identifier_names
-const String SUPPORT_EMAIL = '01030297677a@gmail.com';
+const String SUPPORT_EMAIL = 'soonini2026@gmail.com';
 
 bool get isSupabaseConfigured =>
     !SUPABASE_URL.contains('YOUR-') && !SUPABASE_ANON_KEY.contains('YOUR-');
