@@ -10,113 +10,90 @@ permissions:
 
 env:
   APP_NAME: 지금여기
-  APP_ID: com.jigeumyeogi.app
+  APP_ORG: com.jigeumyeogi
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v6
-
-      - name: 프로젝트 종류 확인
-        id: detect
-        run: |
-          JAVA=17
-          TASK=assembleDebug
-          DIR=android
-          if [ -f gradlew ]; then
-            TYPE=native; DIR=.
-          elif [ -f package.json ] && grep -q '"expo"' package.json; then
-            TYPE=expo; TASK=assembleRelease
-          elif [ -f package.json ] && grep -q '"react-native"' package.json; then
-            TYPE=rn; TASK=assembleRelease
-          elif [ -f package.json ]; then
-            TYPE=web; JAVA=21
-          elif [ -f android/gradlew ] && [ ! -f pubspec.yaml ]; then
-            TYPE=native
-          elif [ ! -f pubspec.yaml ] && [ -n "$(find . -maxdepth 3 -name index.html -not -path './.git/*' -print -quit)" ]; then
-            TYPE=static; JAVA=21
-          else
-            echo "::error::빌드할 수 있는 앱 코드를 찾지 못했어요. 아래 파일 목록을 확인하세요."
-            ls -la
-            exit 1
-          fi
-          echo "종류: $TYPE"
-          {
-            echo "type=$TYPE"
-            echo "java=$JAVA"
-            echo "task=$TASK"
-            echo "dir=$DIR"
-          } >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
-          java-version: ${{ steps.detect.outputs.java }}
+          java-version: 17
 
-      - uses: actions/setup-node@v6
-        if: steps.detect.outputs.type != 'native'
+      - uses: subosito/flutter-action@v2
         with:
-          node-version: 24
-          package-manager-cache: false
+          channel: stable
+          flutter-version: 3.50.3
+          cache: true
 
-      - name: npm 패키지 설치
-        if: contains(fromJSON('["expo","rn","web"]'), steps.detect.outputs.type)
-        run: npm install
-
-      - name: Expo 안드로이드 폴더 생성
-        if: steps.detect.outputs.type == 'expo'
+      - name: main.dart 위치 확인
+        id: src
         run: |
-          if [ ! -f android/gradlew ]; then
-            CI=1 npx expo prebuild --platform android --no-install
-          fi
-
-      - name: 웹을 안드로이드 앱으로 변환
-        if: contains(fromJSON('["web","static"]'), steps.detect.outputs.type)
-        env:
-          TYPE: ${{ steps.detect.outputs.type }}
-        run: |
-          if [ "$TYPE" = web ]; then
-            npm run build --if-present
-          fi
-          if ! ls capacitor.config.* >/dev/null 2>&1; then
-            WEB=""
-            for d in dist build out www; do
-              if [ -f "$d/index.html" ]; then WEB=$d; break; fi
-            done
-            if [ -z "$WEB" ]; then
-              INDEX=$(find . -maxdepth 3 -name index.html -not -path './node_modules/*' -not -path './.git/*' -printf '%d %p\n' | sort -n | head -1 | cut -d' ' -f2-)
-              if [ -z "$INDEX" ]; then
-                echo "::error::index.html이 없어요. 서버 전용 프로젝트는 APK로 만들 수 없어요."
-                exit 1
-              fi
-              WEB=capacitor-www
-              mkdir "$WEB"
-              tar -C "$(dirname "$INDEX")" --exclude=./.git --exclude=./.github --exclude=./node_modules --exclude="./$WEB" -cf - . | tar -C "$WEB" -xf -
+          PUB=$(find . -maxdepth 3 -name pubspec.yaml -not -path './.git/*' -printf '%d %h\n' | sort -n | head -1 | cut -d' ' -f2-)
+          DIR=${PUB:-.}
+          cd "$DIR"
+          if [ ! -f lib/main.dart ]; then
+            SRC=$(find . -maxdepth 4 -name '*main.dart' -not -path './.git/*' -printf '%d %p\n' | sort -n | head -1 | cut -d' ' -f2-)
+            if [ -z "$SRC" ]; then
+              echo "::error::저장소에 main.dart가 없어요. main.dart를 먼저 올려 주세요."
+              exit 1
             fi
-            echo "웹 폴더: $WEB"
-            [ -f package.json ] || npm init -y >/dev/null
-            npm install @capacitor/core@8 @capacitor/android@8
-            npm install -D @capacitor/cli@8
-            npx cap init "$APP_NAME" "$APP_ID" --web-dir "$WEB"
+            echo "$SRC 파일을 lib/main.dart로 복사해요."
+            mkdir -p lib
+            cp "$SRC" lib/main.dart
           fi
-          [ -d android ] || npx cap add android
-          npx cap sync android
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+
+      - name: 안드로이드 프로젝트 준비
+        working-directory: ${{ steps.src.outputs.dir }}
+        run: |
+          if ! ls android/app/build.gradle* >/dev/null 2>&1; then
+            flutter create --platforms=android --org "$APP_ORG" --project-name app .
+            sed -i "s|android:label=\"[^\"]*\"|android:label=\"$APP_NAME\"|" android/app/src/main/AndroidManifest.xml
+          fi
+          MANIFEST=android/app/src/main/AndroidManifest.xml
+          if ! grep -q 'android.permission.INTERNET' "$MANIFEST"; then
+            sed -i '0,/<application/s|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <application|' "$MANIFEST"
+          fi
+          cat "$MANIFEST"
+
+      - name: 패키지 설치
+        working-directory: ${{ steps.src.outputs.dir }}
+        run: |
+          add() {
+            grep -qE "^  $1:" pubspec.yaml || flutter pub add "$1:$2"
+          }
+          add supabase_flutter '^2.18.0'
+          add shared_preferences '^2.5.5'
+          add uuid '^4.5.0'
+          flutter pub get
+
+      - name: 서명 키 불러오기
+        uses: actions/cache@v5
+        with:
+          path: ~/.android/debug.keystore
+          key: debug-keystore-v1
+
+      - name: 서명 키가 없으면 만들기
+        run: |
+          KEY="$HOME/.android/debug.keystore"
+          if [ ! -f "$KEY" ]; then
+            mkdir -p "$HOME/.android"
+            keytool -genkeypair -keystore "$KEY" -storepass android -keypass android \
+              -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
 
       - name: APK 빌드
-        working-directory: ${{ steps.detect.outputs.dir }}
-        run: |
-          chmod +x gradlew
-          ./gradlew ${{ steps.detect.outputs.task }} --no-daemon
-
-      - name: APK 모으기
-        run: |
-          mkdir -p "$RUNNER_TEMP/apk"
-          find "${{ steps.detect.outputs.dir }}" -path '*/build/outputs/apk/*' -name '*.apk' -exec cp {} "$RUNNER_TEMP/apk/" \;
-          ls -lh "$RUNNER_TEMP/apk"
+        working-directory: ${{ steps.src.outputs.dir }}
+        run: flutter build apk --release
 
       - uses: actions/upload-artifact@v6
         with:
-          name: app-apk
-          path: ${{ runner.temp }}/apk/*.apk
+          name: jigeumyeogi-apk
+          path: ${{ steps.src.outputs.dir }}/build/app/outputs/flutter-apk/app-release.apk
           if-no-files-found: error
